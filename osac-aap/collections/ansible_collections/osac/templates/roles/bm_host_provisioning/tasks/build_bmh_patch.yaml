@@ -1,0 +1,78 @@
+---
+- name: Build base BMH patch
+  vars:
+    _secure_boot_requested: "{{ secure_boot_requested | default(false) | bool }}"
+  ansible.builtin.set_fact:
+    bmh_patch:
+      spec:
+        image:
+          url: "{{ ('oci://' ~ template_params.imageURL) if (template_params.imageSourceType | default('') == 'registry' and not template_params.imageURL.startswith('oci://')) else template_params.imageURL }}"
+        online: true
+        bootMode: "{{ 'UEFISecureBoot' if _secure_boot_requested else 'UEFI' }}"
+
+- name: Add checksum to BMH patch for non-OCI images
+  when: >-
+    (template_params.imageSourceType | default('') != 'registry')
+    and
+    (template_params.imageSourceType | default('') != '' or not template_params.imageURL.startswith('oci://'))
+  ansible.builtin.set_fact:
+    bmh_patch: >-
+      {{ bmh_patch | combine({
+           'spec': bmh_patch.spec | combine({
+             'image': bmh_patch.spec.image | combine({
+               'checksum': template_params.imageChecksum,
+               'checksumType': template_params.checksumType
+             })
+           })
+         }, recursive=True) }}
+
+- name: Add networkData to BMH patch
+  when: template_params.networkData | default('') | length > 0
+  ansible.builtin.set_fact:
+    bmh_patch: >-
+      {{ bmh_patch | combine({
+           'spec': bmh_patch.spec | combine({
+             'networkData': {
+               'name': bmh_name ~ '-network-data',
+               'namespace': bmh_namespace
+             }
+           })
+         }, recursive=True) }}
+
+- name: Add userData to BMH patch
+  when: user_data_secret_ref | length > 0
+  ansible.builtin.set_fact:
+    bmh_patch: >-
+      {{ bmh_patch | combine({
+           'spec': bmh_patch.spec | combine({
+             'userData': {
+               'name': bmh_name ~ '-user-data',
+               'namespace': bmh_namespace
+             }
+           })
+         }, recursive=True) }}
+
+- name: Add metaData to BMH patch
+  when: ssh_key | length > 0
+  ansible.builtin.set_fact:
+    bmh_patch: >-
+      {{ bmh_patch | combine({
+           'spec': bmh_patch.spec | combine({
+             'metaData': {
+               'name': bmh_name ~ '-meta-data',
+               'namespace': bmh_namespace
+             }
+           })
+         }, recursive=True) }}
+
+- name: Add fallback root device hints to BMH patch
+  when:
+    - fallback_root_device_hints | default({}) | length > 0
+    - not (bmh_info.spec.rootDeviceHints | default({}))
+  ansible.builtin.set_fact:
+    bmh_patch: >-
+      {{ bmh_patch | combine(
+           {'metadata': {'resourceVersion': bmh_info.metadata.resourceVersion,
+                         'annotations': {'osac.openshift.io/fallback-root-device': fallback_root_device_hints | to_json}},
+            'spec': {'rootDeviceHints': fallback_root_device_hints}},
+           recursive=True) }}

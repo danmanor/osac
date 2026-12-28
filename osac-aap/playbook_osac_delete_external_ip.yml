@@ -1,0 +1,28 @@
+---
+- name: Delete an ExternalIP resource
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    external_ip: "{{ osac_job_vars.resource }}"
+    external_ip_name: "{{ osac_job_vars.resource.metadata.name }}"
+    implementation_strategy: >-
+      {{ osac_job_vars.resource.metadata.annotations
+         ['osac.openshift.io/implementation-strategy'] }}
+    template_parameters: {}
+  pre_tasks:
+    - name: Show resource metadata
+      ansible.builtin.debug:
+        var: osac_job_vars.resource.metadata
+
+  tasks:
+    - name: Display ExternalIP information
+      ansible.builtin.debug:
+        msg:
+          - "Deleting ExternalIP: {{ external_ip_name }}"
+          - "Implementation strategy: {{ implementation_strategy }}"
+
+    - name: Call the selected ExternalIP role
+      ansible.builtin.include_role:
+        name: "{{ template_id_override | default('osac.templates.' + (implementation_strategy | replace('-', '_'))) }}"
+        tasks_from: delete_external_ip

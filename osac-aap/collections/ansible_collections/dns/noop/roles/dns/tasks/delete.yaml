@@ -1,0 +1,6 @@
+---
+- name: DNS record deletion skipped (noop)
+  ansible.builtin.debug:
+    msg: >-
+      Skipping DNS record deletion (noop backend).
+      Remove records manually if no longer needed.

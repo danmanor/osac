@@ -1,0 +1,14 @@
+---
+name: openstack
+title: OpenStack Neutron Network Implementation
+description: >
+  Provisions networking resources using OpenStack Neutron
+
+template_type: network
+
+# NetworkClass registration fields
+fabric_manager: openstack
+capabilities:
+  supports_ipv4: true
+  supports_ipv6: false
+  supports_dual_stack: false

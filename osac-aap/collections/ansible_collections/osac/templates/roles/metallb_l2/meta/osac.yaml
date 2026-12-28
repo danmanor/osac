@@ -1,0 +1,16 @@
+---
+name: metallb-l2
+title: MetalLB L2 Implementation
+description: >
+  Provisions MetalLB resources for ExternalIPPool and ExternalIP using L2 advertisement.
+  Creates IPAddressPool and L2Advertisement for pools, and LoadBalancer
+  Services for individual IP allocation on bare-metal clusters.
+
+template_type: network
+
+# NetworkClass registration fields
+fabric_manager: metallb_l2
+capabilities:
+  supports_ipv4: true
+  supports_ipv6: false
+  supports_dual_stack: false

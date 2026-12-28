@@ -1,0 +1,79 @@
+- name: Set install step defaults
+  ansible.builtin.set_fact:
+    # CI owns ingress claims and orchestration, reusing service DNS and ingress helpers.
+    install_step_pre_install_hook_default:
+      name: osac.templates.ocp_ci_small
+      tasks_from: noop.yaml
+    install_step_hosted_cluster_default:
+      name: osac.service.hosted_cluster
+      tasks_from: main.yaml
+    install_step_external_access_default:
+      name: ci.steps.external_access
+      tasks_from: create.yaml
+    install_step_retrieve_kubeconfig_default:
+      name: osac.service.retrieve_kubeconfig
+      tasks_from: main.yaml
+    install_step_wait_for_cluster_operators_default:
+      name: osac.service.wait_for
+      tasks_from: wait_for_cluster_operators.yaml
+    # Guest-network DaemonSets cannot schedule until the Agent NodePool
+    # installs its first worker, so waiting here would deadlock CI provisioning.
+    skip_cluster_operators_wait: true
+    install_step_post_install_hook_default:
+      name: osac.templates.ocp_ci_small
+      tasks_from: noop.yaml
+
+- name: Step - Pre-install hook
+  ansible.builtin.include_role:
+    name: "{{ (install_step_pre_install_hook_override | default(install_step_pre_install_hook_default)).name }}"
+    tasks_from: "{{ (install_step_pre_install_hook_override | default(install_step_pre_install_hook_default)).tasks_from }}"
+
+- name: Step - Create hosted cluster
+  ansible.builtin.include_role:
+    name: "{{ (install_step_hosted_cluster_override | default(install_step_hosted_cluster_default)).name }}"
+    tasks_from: "{{ (install_step_hosted_cluster_override | default(install_step_hosted_cluster_default)).tasks_from }}"
+  vars:
+    hosted_cluster_name: "{{ cluster_order.metadata.name }}"
+    hosted_cluster_namespace: "{{ cluster_working_namespace }}"
+    hosted_cluster_settings:
+      ocp_release_image: "{{ ocp_release_image }}"
+      pull_secret: "{{ template_parameters.pull_secret }}"
+      ssh_public_key: "{{ template_parameters.ssh_public_key }}"
+      # Agent-platform CNO cannot probe guest-worker MTU. The CI BMaaS
+      # network has a 1500-byte uplink, so the OVN tunnel MTU is 1400.
+      ovn_kubernetes_mtu: 1400
+    hosted_cluster_node_requests: "{{ cluster_order.spec.nodeRequests }}"
+    hosted_cluster_state: present
+    hosted_cluster_enable_acm_registration: "{{ ocp_ci_small_enable_acm_registration | bool }}"
+    hosted_cluster_infrastructure_availability_policy: "{{ lookup('env', 'HOSTED_CLUSTER_INFRASTRUCTURE_AVAILABILITY_POLICY', default='SingleReplica') }}"
+
+- name: Step - Configure external access
+  ansible.builtin.include_role:
+    name: "{{ (install_step_external_access_override | default(install_step_external_access_default)).name }}"
+    tasks_from: "{{ (install_step_external_access_override | default(install_step_external_access_default)).tasks_from }}"
+  vars:
+    external_access_name: "{{ cluster_order.metadata.name }}"
+    external_access_state: present
+    external_access_namespace: "{{ cluster_working_namespace }}"
+    external_access_skip_network_operator_wait: true
+
+- name: Step - Retrieve kubeconfig
+  ansible.builtin.include_role:
+    name: "{{ (install_step_retrieve_kubeconfig_override | default(install_step_retrieve_kubeconfig_default)).name }}"
+    tasks_from: "{{ (install_step_retrieve_kubeconfig_override | default(install_step_retrieve_kubeconfig_default)).tasks_from }}"
+  vars:
+    retrieve_kubeconfig_cluster_name: "{{ cluster_order.metadata.name }}"
+    retrieve_kubeconfig_namespace: "{{ cluster_working_namespace }}"
+
+- name: Step - Wait for cluster operators
+  when: not skip_cluster_operators_wait
+  ansible.builtin.include_role:
+    name: "{{ (install_step_wait_for_cluster_operators_override | default(install_step_wait_for_cluster_operators_default)).name }}"
+    tasks_from: "{{ (install_step_wait_for_cluster_operators_override | default(install_step_wait_for_cluster_operators_default)).tasks_from }}"
+  vars:
+    wait_for_kubeconfig: "{{ admin_kubeconfig }}"
+
+- name: Step - Post-install hook
+  ansible.builtin.include_role:
+    name: "{{ (install_step_post_install_hook_override | default(install_step_post_install_hook_default)).name }}"
+    tasks_from: "{{ (install_step_post_install_hook_override | default(install_step_post_install_hook_default)).tasks_from }}"

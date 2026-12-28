@@ -1,0 +1,18 @@
+---
+name: netris
+title: Netris Network Implementation
+description: >
+  Provisions networking resources using Netris Controller API.
+  Maps VirtualNetwork to VPC and Subnet to V-Net (L2VPN). SecurityGroups
+  are no-ops (the Kubernetes manager enforces them). A physical
+  NetworkAttachment moves the host's fabric ports to the Subnet's V-Net.
+
+template_type: network
+
+# NetworkClass registration fields
+fabric_manager: netris
+capabilities:
+  supports_ipv4: true
+  supports_ipv6: false
+  supports_dual_stack: false
+  supports_east_west_ethernet: true

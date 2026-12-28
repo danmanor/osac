@@ -1,0 +1,206 @@
+{{- if .Values.instanceGroups.clusterFulfillment.enabled }}
+{{- $ingress := dict }}
+{{- if .Capabilities.APIVersions.Has "config.openshift.io/v1/Ingress" }}
+{{- $ingress = lookup "config.openshift.io/v1" "Ingress" "" "cluster" }}
+{{- end }}
+{{- $ingressDomain := "" }}
+{{- if $ingress }}{{- $ingressDomain = $ingress.spec.domain | default "" }}{{- end }}
+{{- $baseDomain := "" }}
+{{- if $ingressDomain }}
+{{- $baseDomain = printf "hosted.%s" ($ingressDomain | trimPrefix "apps.") }}
+{{- end }}
+{{- /* csiCharts fills the CSI chart keys; the same keys in config win. */}}
+{{- $csiEnv := include "osac-aap.csiChartEnv" (dict "Values" .Values) | fromYaml -}}
+{{- $cfg := merge (deepCopy (.Values.instanceGroups.clusterFulfillment.config | default dict)) $csiEnv -}}
+{{- $sec := .Values.instanceGroups.clusterFulfillment.secret | default dict -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data:
+  {{- /* Network manager settings belong only to network-fulfillment jobs. */}}
+  {{- range $key, $val := $cfg }}
+  {{- if and $val (ne $key "HOSTED_CLUSTER_BASE_DOMAIN") (ne $key "NETWORK_CLASS") (not (hasPrefix "NETRIS_" $key)) }}
+  {{ $key }}: {{ $val | quote }}
+  {{- end }}
+  {{- end }}
+  HOSTED_CLUSTER_BASE_DOMAIN: {{ index $cfg "HOSTED_CLUSTER_BASE_DOMAIN" | default $baseDomain | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+type: Opaque
+data:
+  {{- /* Network manager credentials belong only to network-fulfillment jobs. */}}
+  {{- range $key, $val := $sec }}
+  {{- if and $val (not (hasPrefix "NETRIS_" $key)) }}
+  {{ $key }}: {{ $val | b64enc | quote }}
+  {{- end }}
+  {{- end }}
+{{- else }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data: {}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+type: Opaque
+data: {}
+{{- end }}
+---
+{{- if .Values.instanceGroups.networkFulfillment.enabled }}
+{{/* Settings and credentials of the network managers, written verbatim
+     (network manager contract §4.3). */}}
+{{- $cfg := .Values.instanceGroups.networkFulfillment.config | default dict -}}
+{{- $sec := .Values.instanceGroups.networkFulfillment.secret | default dict -}}
+{{/* AgentlessNet allocates VirtualNetwork transit /31s from this provider-owned
+     pool. The umbrella chart owns the value and rejects raw overrides. */}}
+{{- $globalNetworking := ((.Values.global | default dict).networking | default dict) -}}
+{{- $agentlessNet := ($globalNetworking.agentlessNet | default dict) -}}
+{{- if and (eq ($globalNetworking.fabricManager | default "") "agentless_net") ($agentlessNet.transitPoolCidr | default "") -}}
+{{- $cfg = merge (dict "AGENTLESS_NET_TRANSIT_POOL" $agentlessNet.transitPoolCidr) $cfg -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: network-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data:
+  {{- range $key, $val := $cfg }}
+  {{- if $val }}
+  {{ $key }}: {{ $val | quote }}
+  {{- end }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: network-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+type: Opaque
+data:
+  {{- range $key, $val := $sec }}
+  {{- if $val }}
+  {{ $key }}: {{ $val | b64enc | quote }}
+  {{- end }}
+  {{- end }}
+{{- else }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: network-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data: {}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: network-fulfillment-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+type: Opaque
+data: {}
+{{- end }}
+---
+{{- if .Values.instanceGroups.storageFulfillment.enabled }}
+{{- /* csiCharts fills the CSI chart keys; the same keys in config win. */}}
+{{- $csiEnv := include "osac-aap.csiChartEnv" (dict "Values" .Values "backends" true) | fromYaml -}}
+{{- $cfg := merge (deepCopy (.Values.instanceGroups.storageFulfillment.config | default dict)) $csiEnv -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: storage-operations-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data:
+  {{- range $key, $val := $cfg }}
+  {{- if $val }}
+  {{ $key }}: {{ $val | quote }}
+  {{- end }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: storage-operations-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+type: Opaque
+data:
+  {{- range $key, $val := .Values.instanceGroups.storageFulfillment.secret }}
+  {{- if $val }}
+  {{ $key }}: {{ $val | b64enc | quote }}
+  {{- end }}
+  {{- end }}
+{{- else }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: storage-operations-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data: {}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: storage-operations-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+type: Opaque
+data: {}
+{{- end }}
+---
+{{- if .Values.instanceGroups.publishTemplates.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: publish-templates-ig
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+    osac.openshift.io/project: osac-aap
+data:
+  OSAC_TEMPLATE_COLLECTIONS: {{ .Values.instanceGroups.publishTemplates.config.OSAC_TEMPLATE_COLLECTIONS | quote }}
+  OSAC_FULFILLMENT_SERVICE_URI: {{ .Values.instanceGroups.publishTemplates.config.OSAC_FULFILLMENT_SERVICE_URI | quote }}
+{{- end }}

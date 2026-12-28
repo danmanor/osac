@@ -1,0 +1,9 @@
+argument_specs:
+  main:
+    options:
+      cluster_order:
+        type: dict
+        required: true
+      cluster_working_namespace:
+        type: str
+        required: true

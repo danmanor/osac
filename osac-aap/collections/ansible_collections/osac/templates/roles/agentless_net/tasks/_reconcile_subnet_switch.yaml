@@ -1,0 +1,112 @@
+---
+- name: Derive stable AgentlessNet VLAN metadata for this switch
+  ansible.builtin.set_fact:
+    _agentless_net_subnet_vlan_name: "osac-subnet-{{ _agentless_net_subnet.uid[:12] }}"
+    _agentless_net_switch_trunk_ports: "{{ hostvars[_agentless_net_switch_name].trunk_ports }}"
+
+- name: Read the normalized VLAN state before Subnet reconciliation
+  ansible.builtin.include_tasks: _read_subnet_switch_vlans.yaml
+
+- name: Detect whether the saved VLAN is present on this switch
+  ansible.builtin.set_fact:
+    _agentless_net_switch_vlan_present: >-
+      {{ _agentless_net_subnet.vlan_id | int
+         in network_runner_vlans.used_vlan_ids }}
+
+- name: Create the saved VLAN when it is absent
+  ansible.builtin.include_role:
+    name: agentless_net.l2.vlan
+    tasks_from: create
+    apply:
+      delegate_to: "{{ _agentless_net_switch_name }}"
+      become: true
+  vars:
+    ansible_connection: ssh
+    ansible_host: "{{ hostvars[_agentless_net_switch_name].ansible_host }}"
+    ansible_user: "{{ hostvars[_agentless_net_switch_name].ansible_user }}"
+    ansible_port: "{{ hostvars[_agentless_net_switch_name].ansible_port }}"
+    ansible_network_os: "{{ hostvars[_agentless_net_switch_name].ansible_network_os }}"
+    vlan_id: "{{ _agentless_net_subnet.vlan_id }}"
+    vlan_name: "{{ _agentless_net_subnet_vlan_name }}"
+  when:
+    - _agentless_net_subnet_action == 'create'
+    - not _agentless_net_switch_vlan_present | bool
+  no_log: true
+
+- name: Reconcile the saved VLAN on every declared trunk
+  ansible.builtin.include_tasks: _reconcile_subnet_trunk.yaml
+  loop: "{{ _agentless_net_switch_trunk_ports }}"
+  loop_control:
+    loop_var: _agentless_net_subnet_port
+    label: "{{ _agentless_net_subnet_port }}"
+
+- name: Read the normalized VLAN state after Subnet trunk reconciliation
+  ansible.builtin.include_tasks: _read_subnet_switch_vlans.yaml
+  when: _agentless_net_subnet_action == 'delete'
+
+- name: Initialize the flag for saved VLAN memberships outside the trunks
+  ansible.builtin.set_fact:
+    _agentless_net_unexpected_vlan_member: false
+  when: _agentless_net_subnet_action == 'delete'
+
+- name: Detect the saved VLAN on interfaces outside the declared trunks
+  ansible.builtin.set_fact:
+    _agentless_net_unexpected_vlan_member: true
+  loop: "{{ network_runner_vlans.interfaces }}"
+  when:
+    - _agentless_net_subnet_action == 'delete'
+    - item.name != 'br_default'
+    - item.name not in _agentless_net_switch_trunk_ports
+    - _agentless_net_subnet.vlan_id | int in item.vlan_ids
+  no_log: true
+
+- name: Retain Subnet allocation if the saved VLAN is attached outside its declared trunks
+  ansible.builtin.assert:
+    that:
+      - not _agentless_net_unexpected_vlan_member | bool
+    fail_msg: >-
+      AgentlessNet found the saved Subnet VLAN on a switch interface outside
+      the configured trunks; detach that interface before retrying deletion.
+  when: _agentless_net_subnet_action == 'delete'
+  no_log: true
+
+- name: Detect whether the VLAN remains on the switch after trunk cleanup
+  ansible.builtin.set_fact:
+    _agentless_net_switch_vlan_present: >-
+      {{ _agentless_net_subnet.vlan_id | int
+         in network_runner_vlans.used_vlan_ids }}
+  when: _agentless_net_subnet_action == 'delete'
+
+- name: Delete the VLAN from the switch after all memberships are removed
+  ansible.builtin.include_role:
+    name: agentless_net.l2.vlan
+    tasks_from: delete
+    apply:
+      delegate_to: "{{ _agentless_net_switch_name }}"
+      become: true
+  vars:
+    ansible_connection: ssh
+    ansible_host: "{{ hostvars[_agentless_net_switch_name].ansible_host }}"
+    ansible_user: "{{ hostvars[_agentless_net_switch_name].ansible_user }}"
+    ansible_port: "{{ hostvars[_agentless_net_switch_name].ansible_port }}"
+    ansible_network_os: "{{ hostvars[_agentless_net_switch_name].ansible_network_os }}"
+    vlan_id: "{{ _agentless_net_subnet.vlan_id }}"
+    vlan_name: "{{ _agentless_net_subnet_vlan_name }}"
+  when:
+    - _agentless_net_subnet_action == 'delete'
+    - _agentless_net_switch_vlan_present | bool
+  no_log: true
+
+- name: Read the normalized VLAN state after Subnet VLAN deletion
+  ansible.builtin.include_tasks: _read_subnet_switch_vlans.yaml
+  when: _agentless_net_subnet_action == 'delete'
+
+- name: Require the saved VLAN to be absent after switch deletion
+  ansible.builtin.assert:
+    that:
+      - _agentless_net_subnet.vlan_id | int not in network_runner_vlans.used_vlan_ids
+    fail_msg: >-
+      AgentlessNet could not verify the saved Subnet VLAN was removed from
+      the switch; the VLAN reservation is retained.
+  when: _agentless_net_subnet_action == 'delete'
+  no_log: true

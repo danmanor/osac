@@ -1,0 +1,76 @@
+---
+argument_specs:
+  create_subnet:
+    options:
+      subnet:
+        type: dict
+        required: true
+        description: Subnet CR from fulfillment-api via osac_job_vars
+      subnet_name:
+        type: str
+        required: true
+        description: Name of the Subnet resource
+      template_parameters:
+        type: dict
+        description: Template-specific parameters (reserved for future use)
+        options: {}
+        default: {}
+
+  delete_subnet:
+    options:
+      subnet:
+        type: dict
+        required: true
+        description: Subnet CR from fulfillment-api via osac_job_vars
+      subnet_name:
+        type: str
+        required: true
+        description: Name of the Subnet resource
+
+  create_virtual_network:
+    options:
+      virtual_network:
+        type: dict
+        required: true
+        description: VirtualNetwork CR from fulfillment-api via osac_job_vars
+      virtual_network_name:
+        type: str
+        required: true
+        description: Name of the VirtualNetwork resource
+      template_parameters:
+        type: dict
+        description: Template-specific parameters (reserved for future use)
+        options: {}
+        default: {}
+
+  delete_virtual_network:
+    options:
+      virtual_network:
+        type: dict
+        required: true
+        description: VirtualNetwork CR from fulfillment-api via osac_job_vars
+      virtual_network_name:
+        type: str
+        required: true
+        description: Name of the VirtualNetwork resource
+
+  # SecurityGroup entrypoints delegate to the network_policy role (see
+  # tasks/create_security_group.yaml and tasks/delete_security_group.yaml).
+  create_security_group:
+    options:
+      security_group:
+        type: dict
+        required: true
+        description: SecurityGroup CR from fulfillment-api via osac_job_vars
+      template_parameters:
+        type: dict
+        description: Template-specific parameters (reserved for future use)
+        options: {}
+        default: {}
+
+  delete_security_group:
+    options:
+      security_group:
+        type: dict
+        required: true
+        description: SecurityGroup CR from fulfillment-api via osac_job_vars

@@ -1,0 +1,222 @@
+---
+# Unit tests for osac.service.enumerate_templates role.
+# Each play is guarded by a `when` condition -- only the play whose controlling
+# variable is defined will run. Pass exactly one variable per invocation.
+#
+# No cluster or external service required -- the role uses Jinja2 filter plugins
+# that discover templates from locally installed Ansible collections.
+#
+# Required: the osac.templates collection must be available (it is, as a local
+# collection in collections/ansible_collections/osac/templates/).
+#
+#   Test 1 (happy path -- discover all template types):
+#     ansible-playbook ... -e test_discover_all=true
+#
+#   Test 2 (nonexistent collection -- graceful empty result):
+#     ansible-playbook ... -e test_nonexistent_collection=true
+#
+#   Test 3 (invalid collection name format):
+#     ansible-playbook ... -e test_invalid_collection_name=true
+#
+#   Test 4 (mixed valid and invalid collections):
+#     ansible-playbook ... -e test_mixed_collections=true
+
+# ──────────────────────────────────────────────────────────────
+# Test 1: Discover all template types from osac.templates
+# Expected: finds cluster and compute_instance templates
+# ──────────────────────────────────────────────────────────────
+- name: "Test enumerate_templates -- discover all template types"
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Run enumerate_templates role with default collection
+      ansible.builtin.include_role:
+        name: osac.service.enumerate_templates
+      vars:
+        osac_template_collections:
+          - osac.templates
+      when: test_discover_all | default(false) | bool
+
+    - name: Verify cluster templates discovered
+      ansible.builtin.assert:
+        that:
+          - osac_cluster_templates is defined
+          - osac_cluster_templates | length >= 3
+          - >-
+            osac_cluster_templates | map(attribute='id') | list
+            is superset([
+              'osac.templates.ocp_small',
+              'osac.templates.ocp_ci_small',
+              'osac.templates.ocp_4_20_small_nico'
+            ])
+        fail_msg: >-
+          Expected at least 3 cluster templates (ocp_small, ocp_ci_small, ocp_4_20_small_nico).
+          Got: {{ osac_cluster_templates | default([]) | map(attribute='id') | list }}
+        success_msg: "Found {{ osac_cluster_templates | length }} cluster template(s): {{ osac_cluster_templates | map(attribute='id') | list }}"
+      when: test_discover_all | default(false) | bool
+
+    - name: Verify cluster template structure
+      ansible.builtin.assert:
+        that:
+          - item.id is defined
+          - item.title is defined
+          - item.title | length > 0
+          - item.nodeSets is not defined
+          - item.node_sets is not defined
+          - item.default_node_request is not defined
+          - item.allowed_resource_classes is not defined
+        fail_msg: "Cluster template '{{ item.id }}' missing required fields"
+        success_msg: "Cluster template '{{ item.id }}' has correct structure"
+      loop: "{{ osac_cluster_templates }}"
+      loop_control:
+        label: "{{ item.id }}"
+      when: test_discover_all | default(false) | bool
+
+    - name: Verify compute instance templates discovered
+      ansible.builtin.assert:
+        that:
+          - osac_compute_instance_templates is defined
+          - osac_compute_instance_templates | length >= 1
+          - osac_compute_instance_templates | map(attribute='id') | list is superset(['osac.templates.ocp_virt_vm'])
+        fail_msg: >-
+          Expected at least 1 compute instance template (ocp_virt_vm).
+          Got: {{ osac_compute_instance_templates | default([]) | map(attribute='id') | list }}
+        success_msg: "Found {{ osac_compute_instance_templates | length }} compute instance template(s)"
+      when: test_discover_all | default(false) | bool
+
+    - name: Verify add-on operator templates discovered
+      ansible.builtin.assert:
+        that:
+          - osac_addon_operator_templates is defined
+          - osac_addon_operator_templates | length >= 1
+        fail_msg: "Expected at least one supported add-on operator template"
+        success_msg: "Found {{ osac_addon_operator_templates | length }} add-on operator template(s)"
+      when: test_discover_all | default(false) | bool
+
+    - name: Verify add-on operator template metadata fields
+      ansible.builtin.assert:
+        that:
+          - >-
+            osac_addon_operator_templates | selectattr('id', 'defined') | list | length
+            == osac_addon_operator_templates | length
+          - >-
+            osac_addon_operator_templates | selectattr('min_ocp_version', 'defined') | list | length
+            == osac_addon_operator_templates | length
+          - >-
+            osac_addon_operator_templates | selectattr('dependencies', 'defined') | list | length
+            == osac_addon_operator_templates | length
+        fail_msg: >-
+          Expected every add-on operator template to include id, min_ocp_version,
+          and dependencies.
+          Got: {{ osac_addon_operator_templates | default([]) | map(attribute='id') | list }}
+      when: test_discover_all | default(false) | bool
+
+    - name: Verify add-on operator template IDs are unique
+      ansible.builtin.assert:
+        that:
+          - >-
+            osac_addon_operator_templates | map(attribute='id') | list | unique | length
+            == osac_addon_operator_templates | length
+        fail_msg: >-
+          Expected add-on operator template IDs to be unique.
+          Got: {{ osac_addon_operator_templates | default([]) | map(attribute='id') | list }}
+      when: test_discover_all | default(false) | bool
+
+# ──────────────────────────────────────────────────────────────
+# Test 2: Nonexistent collection -- should return empty lists
+# Expected: role succeeds, all lists are empty
+# ──────────────────────────────────────────────────────────────
+- name: "Test enumerate_templates -- nonexistent collection"
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Run enumerate_templates with nonexistent collection
+      ansible.builtin.include_role:
+        name: osac.service.enumerate_templates
+      vars:
+        osac_template_collections:
+          - nonexistent.collection
+      when: test_nonexistent_collection | default(false) | bool
+
+    - name: Verify all template lists are empty
+      ansible.builtin.assert:
+        that:
+          - osac_cluster_templates is defined
+          - osac_cluster_templates | length == 0
+          - osac_compute_instance_templates is defined
+          - osac_compute_instance_templates | length == 0
+          - osac_addon_operator_templates is defined
+          - osac_addon_operator_templates | length == 0
+        fail_msg: >-
+          Expected empty lists for nonexistent collection.
+          Clusters: {{ osac_cluster_templates | default([]) | length }},
+          CIs: {{ osac_compute_instance_templates | default([]) | length }}
+        success_msg: "Nonexistent collection returned empty lists as expected"
+      when: test_nonexistent_collection | default(false) | bool
+
+# ──────────────────────────────────────────────────────────────
+# Test 3: Invalid collection name format -- should not crash
+# Expected: role succeeds with empty lists (filter validates format)
+# ──────────────────────────────────────────────────────────────
+- name: "Test enumerate_templates -- invalid collection name format"
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Run enumerate_templates with invalid collection name
+      ansible.builtin.include_role:
+        name: osac.service.enumerate_templates
+      vars:
+        osac_template_collections:
+          - "not-a-valid-name"
+      when: test_invalid_collection_name | default(false) | bool
+
+    - name: Verify all template lists are empty
+      ansible.builtin.assert:
+        that:
+          - osac_cluster_templates is defined
+          - osac_cluster_templates | length == 0
+          - osac_compute_instance_templates is defined
+          - osac_compute_instance_templates | length == 0
+          - osac_addon_operator_templates is defined
+          - osac_addon_operator_templates | length == 0
+        fail_msg: "Expected empty lists for invalid collection name"
+        success_msg: "Invalid collection name handled gracefully"
+      when: test_invalid_collection_name | default(false) | bool
+
+# ──────────────────────────────────────────────────────────────
+# Test 4: Mixed valid and invalid -- should discover from valid only
+# Expected: finds templates from osac.templates, ignores bad entry
+# ──────────────────────────────────────────────────────────────
+- name: "Test enumerate_templates -- mixed valid and invalid collections"
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Run enumerate_templates with mixed collections
+      ansible.builtin.include_role:
+        name: osac.service.enumerate_templates
+      vars:
+        osac_template_collections:
+          - "bad-name"
+          - osac.templates
+          - nonexistent.collection
+      when: test_mixed_collections | default(false) | bool
+
+    - name: Verify templates found from valid collection despite invalid entries
+      ansible.builtin.assert:
+        that:
+          - osac_cluster_templates is defined
+          - osac_cluster_templates | length >= 2
+          - osac_compute_instance_templates is defined
+          - osac_compute_instance_templates | length >= 1
+          - osac_addon_operator_templates is defined
+          - osac_addon_operator_templates | length >= 1
+        fail_msg: >-
+          Expected templates from osac.templates despite invalid entries.
+          Clusters: {{ osac_cluster_templates | default([]) | length }},
+          CIs: {{ osac_compute_instance_templates | default([]) | length }}
+        success_msg: "Mixed collections handled correctly: valid templates discovered, invalid entries ignored"
+      when: test_mixed_collections | default(false) | bool

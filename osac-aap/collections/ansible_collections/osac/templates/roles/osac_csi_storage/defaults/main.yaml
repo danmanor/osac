@@ -1,0 +1,54 @@
+---
+# Namespace created on the tenant cluster for the OSAC CSI driver workloads.
+# Must match the csi-driver Helm chart's .Values.namespace default.
+osac_csi_driver_namespace: osac-csi
+
+# Label the csi-driver chart puts on the VAST NFS node plugin DaemonSet.
+# ensure_storage_class refuses VAST NFS tiers when no DaemonSet has it.
+osac_csi_vast_nfs_node_label: app.kubernetes.io/name=vast-csi-node-nfs
+
+# CSI driver name registered with Kubernetes (must match provisioner in StorageClasses).
+osac_csi_driver_name: csi.osac.openshift.io
+
+# csi-driver Helm chart reference and version. Like osac.service.csi_driver_install,
+# they come from OSAC_CSI_DRIVER_CHART_REF and OSAC_CSI_DRIVER_CHART_VERSION, which
+# the release pipeline stamps through aap.csiCharts.driver, so hub and tenant
+# clusters run identical binaries.
+osac_csi_driver_chart_ref: >-
+  {{ lookup('env', 'OSAC_CSI_DRIVER_CHART_REF')
+     | default('oci://ghcr.io/osac-project/charts/csi-driver', true) }}
+osac_csi_driver_chart_version: "{{ lookup('env', 'OSAC_CSI_DRIVER_CHART_VERSION') }}"
+
+# Helm release name on the tenant cluster.  Matches the hub-side release name used by
+# osac.service.csi_driver_install so tooling, dashboards, and runbooks use a consistent name.
+# The csi-driver chart's fullname template produces "<release>-controller" for the Deployment
+# when the release name already contains the chart name ("csi-driver" ⊆ "csi-driver").
+osac_csi_driver_helm_release: csi-driver
+
+# Names the Secret the chart reads.
+osac_csi_driver_credentials_secret_name: osac-csi-driver-credentials
+
+# TLS: set true to skip TLS verification when the fulfillment-service endpoint uses a
+# self-signed certificate.  Should be false in production.
+osac_csi_driver_fulfillment_tls_insecure: false
+
+
+# StorageClass reclaim policy.
+osac_csi_driver_reclaim_policy: Delete
+
+# StorageClass volumeBindingMode. Immediate is preferred for OSAC-managed tiers
+# because the backend handles topology independently.
+osac_csi_driver_volume_binding_mode: Immediate
+
+# Extra Helm values for the install_driver entry point, merged recursively over the
+# computed values; the caller's values win and lists replace. The caller sets this
+# only from playbook or operator job vars, never from tenant-controlled input, and
+# never with a VAST credential.
+osac_csi_driver_extra_values: {}
+
+# Per-vendor node CSI socket paths for volume mounting on guest worker nodes,
+# matching csi_driver_install_vendor_node_socket_paths from OSAC-3290.
+osac_csi_driver_vendor_node_socket_paths:
+  vast: /var/lib/kubelet/plugins/csi.vast.vastdata.com
+  netapp: /var/lib/kubelet/plugins/csi.trident.netapp.io
+  pure: /var/lib/kubelet/plugins/csi.pure.purestorage.com

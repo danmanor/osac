@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: storage-operations-ig
+data:
+  # Storage tier definitions are no longer configured here — osac-operator resolves them
+  # from the Tier API and passes them via the storage_tier_definitions extra_vars key on
+  # each AAP job (OSAC-1992). qos_policy is derived automatically by the storage_provider
+  # role, not configured per tier.
+
+  # Whether to create a VolumeSnapshotClass alongside each StorageClass is no longer
+  # a configurable toggle — the role always checks live whether the VolumeSnapshot CRD
+  # is installed on the target cluster and creates VolumeSnapshotClasses only if so.
+
+  # TLS certificate validation for VAST VMS API calls.
+  # Set to "false" for self-signed certificates in dev/test environments.
+  # VAST_VALIDATE_CERTS: "true"
+
+  # Client addresses granted no-squash on tenant NFS exports, comma-separated.
+  # KubeVirt's node-side mount needs it (qemu chowns the disk image as a
+  # non-root user, which a squashed root cannot do), so the default is "*",
+  # every client. Narrow it to the addresses the hub nodes use on the VAST data
+  # network so a client that can merely route to a tenant VIP cannot write as
+  # root there.
+  # VAST_NFS_NO_SQUASH_CLIENTS: "10.100.0.0/22"
+
+  # Per-tenant VIP pool (osac-<tenant>-vippool). OSAC reuses the pool if it already
+  # exists (pre-created by the cloud admin). To let OSAC self-create a dedicated pool
+  # per tenant when missing, set a routable supernet on the VAST data network; each
+  # tenant gets a slice of VAST_VIP_POOL_SLICE_SIZE addresses (default 4) at offset
+  # tenant_id * slice_size. Leave the supernet empty to require pre-created pools.
+  # VAST_VIP_POOL_SUPERNET: "10.100.0.0/22"
+  # VAST_VIP_POOL_SLICE_SIZE: "4"
+
+  # Gateway IP applied to self-created VIP pools (optional).
+  # VAST_VIP_POOL_GW_IP: ""
+  # VAST_VIP_POOL_GW_IPV6: ""
+
+  # Namespace on hub cluster where VAST config Secrets (vast-tenant-config-*, vast-tenant-backend-config-*) are stored.
+  # Defaults to the IG pod's own namespace (auto-detected, no config needed).
+  # Only set this if the config namespace differs from the IG pod's own namespace.
+  # OSAC_STORAGE_CONFIG_NAMESPACE: "osac-system"

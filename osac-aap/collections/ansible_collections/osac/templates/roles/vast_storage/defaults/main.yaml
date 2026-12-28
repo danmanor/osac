@@ -1,0 +1,66 @@
+---
+# VAST-specific defaults — all use vast_storage_ prefix.
+
+# K8s Secret on hub cluster that stores per-tenant VAST config.
+#
+# Two names, deliberately from two different prefixes so they can never collide:
+# the per-backend Secret <backend prefix><tenant>-<backend-id> and the alias
+# <config prefix><tenant> that the operator's volume provisioner looks up. Tenant
+# names and backend ids are both DNS labels, so a single prefix would let tenant
+# "a-b" with backend "c" land on tenant "a" backend "b-c" — one tenant's setup
+# overwriting another tenant's credentials.
+vast_storage_tenant_config_secret_prefix: "vast-tenant-config-"
+vast_storage_tenant_backend_config_secret_prefix: "vast-tenant-backend-config-"
+
+# Namespace for hub-cluster config secrets. Resolution order:
+#   1. OSAC_STORAGE_CONFIG_NAMESPACE env var — explicit override via the storage-operations-ig
+#      ConfigMap, only needed if the config namespace differs from the IG pod's own namespace.
+#   2. The IG pod's own namespace, read from the standard K8s-mounted service account file —
+#      always accurate for wherever the pod actually runs, no per-deployment config needed.
+# No hardcoded fallback — fail loudly if neither source is available
+# rather than silently targeting a wrong namespace.
+vast_storage_config_namespace: >-
+  {{ lookup('env', 'OSAC_STORAGE_CONFIG_NAMESPACE')
+     | default(lookup('file', '/var/run/secrets/kubernetes.io/serviceaccount/namespace', errors='ignore'), true) }}
+
+# Clients allowed to write without NFS root squash. KubeVirt's node-side mount
+# needs it (qemu chowns the disk image as a non-root user, which a squashed root
+# cannot do). "*" is the compatible default; narrow it to the addresses the hub
+# nodes use on the VAST data network (VAST_NFS_NO_SQUASH_CLIENTS) so a client
+# that can merely route to a tenant VIP cannot write as root there.
+vast_storage_nfs_no_squash_clients: >-
+  {{ (lookup('env', 'VAST_NFS_NO_SQUASH_CLIENTS') | default('*', true)).split(',') }}
+
+# TLS certificate validation for VAST VMS API calls.
+vast_storage_validate_certs: "{{ lookup('env', 'VAST_VALIDATE_CERTS') | default('true', true) | bool }}"
+
+# API timeout (seconds) passed to the vastdata.vms modules via the vms: connection dict.
+vast_storage_api_timeout: 30
+
+# Per-tenant VIP pool, referenced by CONVENTION: osac-<tenant>-vippool.
+# OSAC reuses the pool if it already exists (pre-created by the cloud admin or a
+# prior run). If it is missing and vast_storage_vip_pool_supernet is set, OSAC
+# self-creates a dedicated pool owned by the tenant with a carved IP slice; if
+# missing and no supernet is set, onboarding fails with pre-create instructions.
+# For block/NVMe the CSI TENANT_ADMIN resolves the pool by name, so it must exist
+# and be tenant-visible (OSAC-4260). setup.yaml sets this name per tenant; the
+# default documents the convention.
+vast_storage_vip_pool_name: "osac-{{ tenant_name }}-vippool"
+
+# Optional DNS-based VIP resolution: when set, StorageClasses use vip_pool_fqdn
+# instead of vip_pool_name.
+vast_storage_vip_pool_fqdn: "{{ lookup('env', 'VAST_VIP_POOL_FQDN') | default('', true) }}"
+
+# Supernet for self-creating dedicated per-tenant VIP pools (optional). When set,
+# tenant N (by VAST tenant_id) gets vast_storage_vip_pool_slice_size addresses at
+# offset tenant_id * slice_size within this supernet. Must be a real routable
+# range on the VAST data network. Leave empty to require pre-created pools.
+vast_storage_vip_pool_supernet: "{{ lookup('env', 'VAST_VIP_POOL_SUPERNET') | default('', true) }}"
+vast_storage_vip_pool_slice_size: "{{ lookup('env', 'VAST_VIP_POOL_SLICE_SIZE') | default('4', true) | int }}"
+
+# Optional gateway IPs applied to self-created VIP pools.
+vast_storage_vip_pool_gw_ip: "{{ lookup('env', 'VAST_VIP_POOL_GW_IP') | default('', true) }}"
+vast_storage_vip_pool_gw_ipv6: "{{ lookup('env', 'VAST_VIP_POOL_GW_IPV6') | default('', true) }}"
+
+# Local provider naming — each tenant gets its own identity provider.
+vast_storage_local_provider_prefix: "lp-"

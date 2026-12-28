@@ -1,0 +1,18 @@
+---
+- name: Reject RFC 2136 for CI external access
+  ansible.builtin.fail:
+    msg: RFC 2136 requires a generation-aware ClusterOrder DNS job.
+  when: dns_class | default('dns.route53.dns') == 'dns.rfc2136.dns'
+
+- name: Remove CaaS DNS records
+  ansible.builtin.include_role:
+    name: osac.service.external_access
+    tasks_from: caas_dns_delete.yaml
+
+- name: Clear published CaaS endpoints from ClusterOrder
+  ansible.builtin.include_role:
+    name: osac.service.external_access
+    tasks_from: clear.yaml
+
+- name: Release the CI guest ingress VIP after verified teardown
+  ansible.builtin.include_tasks: caas_vip_release.yaml

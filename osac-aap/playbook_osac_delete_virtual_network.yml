@@ -1,0 +1,29 @@
+---
+- name: Delete a VirtualNetwork resource
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    virtual_network: "{{ osac_job_vars.resource }}"
+    virtual_network_name: "{{ osac_job_vars.resource.metadata.name }}"
+    # Implementation strategy set by osac-operator from the dispatcher-resolved manager
+    implementation_strategy: >-
+      {{ osac_job_vars.resource.metadata.annotations
+         ['osac.openshift.io/implementation-strategy'] }}
+    template_parameters: {}
+  pre_tasks:
+    - name: Show resource metadata
+      ansible.builtin.debug:
+        var: osac_job_vars.resource.metadata
+
+  tasks:
+    - name: Display VirtualNetwork information
+      ansible.builtin.debug:
+        msg:
+          - "Deleting VirtualNetwork: {{ virtual_network_name }}"
+          - "Implementation strategy: {{ implementation_strategy }}"
+
+    - name: Call the selected VirtualNetwork role
+      ansible.builtin.include_role:
+        name: "osac.templates.{{ implementation_strategy }}"
+        tasks_from: delete_virtual_network

@@ -1,0 +1,4 @@
+nico_ocp_release_version: "4.20.0"
+external_access_resource_wait_retries: 360
+external_access_resource_wait_delay: 5
+external_access_dns_ttl: 1800

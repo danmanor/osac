@@ -1,0 +1,171 @@
+{{- if .Values.bootstrap.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "osac-aap.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "osac-aap.fullname" . }}-read-admin-secret
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["{{ include "osac-aap.instanceName" . }}-admin-password"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "osac-aap.fullname" . }}-read-admin-secret
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "osac-aap.fullname" . }}-read-admin-secret
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "osac-aap.fullname" . }}-bootstrap
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "osac-aap.fullname" . }}-record-bootstrap-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["{{ include "osac-aap.bootstrapStateName" . }}"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "osac-aap.fullname" . }}-record-bootstrap-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "osac-aap.fullname" . }}-record-bootstrap-state
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "osac-aap.fullname" . }}-bootstrap
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "osac-aap.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "osac-aap.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+    "helm.sh/hook-output-log-policy": hook-failed
+spec:
+  backoffLimit: {{ .Values.bootstrap.backoffLimit }}
+  # Cumulative across all backoffLimit retries; must exceed all init containers'
+  # combined worst-case runtime (see _helpers.tpl) so a stuck attempt exits
+  # cleanly instead of being SIGKILLed.
+  activeDeadlineSeconds: 8400
+  template:
+    metadata:
+      labels:
+        {{- include "osac-aap.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "osac-aap.fullname" . }}-bootstrap
+      initContainers:
+      - name: wait-for-admin-secret
+        image: {{ .Values.bootstrap.cliImage }}
+        command:
+          - /bin/bash
+          - -c
+          - |
+            {{- include "osac-aap.waitForAdminSecretScript" . | nindent 12 }}
+        {{- include "osac-aap.waitForAdminSecretContainerSpec" . | nindent 8 }}
+      - name: wait-for-aap
+        image: {{ .Values.bootstrap.cliImage }}
+        command:
+          - /bin/bash
+          - -c
+          - |
+            {{- include "osac-aap.waitForAapScript" . | nindent 12 }}
+        {{- include "osac-aap.waitForAapContainerSpec" . | nindent 8 }}
+      - name: bootstrap-state
+        image: {{ .Values.bootstrap.cliImage }}
+        command:
+          - /bin/bash
+          - -c
+          - |
+            {{- include "osac-aap.bootstrapIdentityScript" . | nindent 12 }}
+        {{- include "osac-aap.bootstrapStateContainerSpec" . | nindent 8 }}
+      containers:
+      - name: bootstrap
+        image: {{ .Values.bootstrap.image }}
+        # Do not override `command`: it would bypass the execution environment's
+        # entrypoint, which is what guarantees a writable HOME (/runner). With
+        # HOME empty Ansible resolves its temp dir to /.ansible and the run dies
+        # with PermissionError before the playbook starts.
+        args:
+          - bash
+          - -c
+          - |
+            {{- include "osac-aap.bootstrapRunScript" . | nindent 12 }}
+        envFrom:
+        - secretRef:
+            name: {{ .Values.configAsCode.secret }}
+        - configMapRef:
+            name: aap-fulfillment-secret-reader
+            optional: true
+        env:
+        - name: OSAC_AAP_SECRET_READER_CLIENT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: aap-fulfillment-secret-reader
+              key: client-secret
+              optional: true
+        - name: AAP_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "osac-aap.instanceName" . }}-admin-password
+              key: password
+        - name: NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        volumeMounts:
+        - name: config-as-code-manifest-volume
+          mountPath: /var/secrets/config-as-code-manifest
+          readOnly: true
+        - name: bootstrap-state
+          mountPath: /state
+      volumes:
+      - name: config-as-code-manifest-volume
+        secret:
+          secretName: {{ .Values.configAsCode.manifestSecret }}
+      - name: bootstrap-state
+        emptyDir: {}
+      # optional: a missing marker only costs a run, and must never block the pod.
+      - name: bootstrap-state-marker
+        configMap:
+          name: {{ include "osac-aap.bootstrapStateName" . }}
+          optional: true
+      - name: tmp
+        emptyDir: {}
+      restartPolicy: Never
+{{- end }}

@@ -1,0 +1,142 @@
+---
+argument_specs:
+  main:
+    short_description: Storage provider interface role
+    description: >
+      Dispatches storage operations to provider-specific template roles.
+      Validates inputs and enforces the provider and protocol allowlists
+      before any dynamic role name construction to prevent role-name injection.
+    options:
+      storage_provider_block_fstype:
+        type: raw
+        required: false
+        description: >-
+          Opaque nonempty filesystem string for newly created native block StorageClasses.
+          Defaults to OSAC_STORAGE_BLOCK_FSTYPE in the worker environment, or ext4
+          when unset. An explicit variable takes precedence. Type and content are
+          validated only when a new block class consumes this setting.
+      storage_provider_tiers:
+        type: list
+        required: true
+        description: >
+          List of storage tier definitions. Each tier declares its name, protocol,
+          provider, backend_id, and optional QoS settings. name, protocol,
+          provider and backend_id are all mandatory on every tier — a tier whose
+          backend_id is undefined, null or an empty string is rejected before any
+          dispatch. qos_policy is always derived by this role from the tier name —
+          any caller-supplied qos_policy value is ignored and discarded, never
+          used. The dispatcher groups tiers by (provider, backend_id) pair and
+          dispatches once per pair, with the tier subset filtered to that pair.
+          Example: [{name: default, protocol: nfs, provider: vast,
+          backend_id: be-001,
+          qos_limits: {static_limits: {max_reads_bw_mbps: 100, max_writes_bw_mbps: 100}}}]
+      storage_provider_action:
+        type: str
+        required: true
+        choices:
+          - setup
+          - ensure_csi_driver
+          - ensure_storage_class
+          - teardown_cluster_storage
+          - teardown_backend
+        description: >
+          Which storage operation to perform. setup provisions provider-side
+          resources. ensure_csi_driver installs or verifies provider-native CSI
+          drivers on the selected target cluster. ensure_storage_class creates
+          provider configuration, K8s Secrets, and StorageClasses on the target
+          cluster. teardown_cluster_storage removes cluster-side K8s resources
+          without touching backend resources or hub Secret. teardown_backend
+          removes provider backend resources and hub Secret without touching
+          cluster-side K8s resources.
+      storage_provider_block_encryption_passphrase:
+        type: str
+        required: false
+        default: ""
+        no_log: true
+        description: >
+          Passphrase for block encryption. Passed from the Tenant CR event payload.
+          When empty, block StorageClasses are created without host encryption.
+      storage_provider_snapshots_enabled:
+        type: bool
+        required: false
+        default: true
+        description: >
+          Whether to create VolumeSnapshotClasses alongside StorageClasses during
+          ensure_storage_class. Only takes effect when the VolumeSnapshotClass CRD
+          is installed on the target cluster (a live CRD check gates creation
+          regardless of this flag).
+      storage_provider_backend_connections:
+        type: dict
+        required: false
+        default: {}
+        no_log: true
+        description: >
+          Backend connection details (endpoint, username, password), keyed by backend_id,
+          as resolved by osac-operator from the Tier API. Each provider's own
+          credential-sourcing logic looks up the entry for the backend_id(s) present in
+          its dispatched tier subset. Optional because teardown_cluster_storage never
+          needs backend connection details (it only touches cluster-side K8s resources).
+          Example: {be-001: {endpoint: vast.example.com:443, username: admin, password: "***"}}
+      storage_provider_provisioning_target:
+        type: str
+        required: false
+        default: vmaas
+        choices:
+          - vmaas
+          - caas
+        description: >
+          Target the storage job provisions for. vmaas is the hub or VM-hosting
+          cluster, caas is a tenant guest cluster. On caas every provider except
+          the guest-native ones (storage_provider_guest_native_providers) is
+          served by the OSAC CSI role, osac.templates.osac_csi_storage.
+      storage_provider_guest_native_providers:
+        type: list
+        elements: str
+        required: false
+        default:
+          - lvms
+        description: >
+          Providers that keep their own template role on the caas target instead of
+          being served by osac.templates.osac_csi_storage. lvms is the dev/CI-only
+          local tier, whose driver must be installed on the guest itself, which the
+          OSAC CSI driver cannot do. Names are compared with hyphens read as
+          underscores and a trailing _storage removed.
+      storage_provider_vmaas_supported_providers:
+        type: list
+        elements: str
+        required: false
+        default:
+          - vast
+          - lvms
+          - pure
+        description: >
+          Providers the vmaas target can create and tear down StorageClasses for.
+          On vmaas, ensure_storage_class and teardown_cluster_storage fail for any
+          other provider before a provider role runs. Names are compared the same
+          way as storage_provider_guest_native_providers.
+      storage_provider_vmaas_provider_gaps:
+        type: dict
+        required: false
+        default:
+          netapp: >-
+            the API accepts a netapp StorageBackend only with cspManaged: true
+            (netapp_requires_csp_managed)
+        description: >
+          Why the vmaas target refuses a provider, keyed by provider name. The
+          refusal message names this reason; a provider without one gets a
+          generic reason.
+      storage_provider_target_kubeconfig:
+        type: str
+        required: false
+        description: >
+          Optional kubeconfig path for cluster-side storage resources, including
+          native CSI driver installation. When omitted, Kubernetes modules use
+          the execution environment's default context.
+      storage_provider_target_kubeconfig_insecure:
+        type: bool
+        required: false
+        default: false
+        description: >
+          Disable TLS certificate validation for the target kubeconfig. Used for
+          ClusterOrder guest clusters reached through routes whose certificate
+          does not match the kubeconfig CA.

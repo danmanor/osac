@@ -1,0 +1,30 @@
+---
+- name: Create a Subnet resource
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    subnet: "{{ osac_job_vars.resource }}"
+    subnet_name: "{{ osac_job_vars.resource.metadata.name }}"
+    # Implementation strategy set by osac-operator from parent VirtualNetwork spec
+    implementation_strategy: >-
+      {{ osac_job_vars.resource.metadata.annotations
+         ['osac.openshift.io/implementation-strategy'] }}
+    template_parameters: {}
+  pre_tasks:
+    - name: Show resource metadata
+      ansible.builtin.debug:
+        var: osac_job_vars.resource.metadata
+
+  tasks:
+    - name: Display Subnet information
+      ansible.builtin.debug:
+        msg:
+          - "Subnet name: {{ subnet_name }}"
+          - "Implementation strategy: {{ implementation_strategy }}"
+          - "Template parameters: {{ template_parameters }}"
+
+    - name: Call the selected Subnet role
+      ansible.builtin.include_role:
+        name: "osac.templates.{{ implementation_strategy }}"
+        tasks_from: create_subnet

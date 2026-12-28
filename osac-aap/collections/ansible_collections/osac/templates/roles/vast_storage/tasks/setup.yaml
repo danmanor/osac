@@ -1,0 +1,761 @@
+---
+# VAST setup: multi-tier resource provisioning with per-tenant user credentials.
+# Creates: VAST tenant, per-tier views, per-tenant user.
+# Persists tenant config + credentials to hub Secret.
+# Hub Secret write is INSIDE the block so rescue can clean up the user on failure.
+#
+# VIP pool: per-tenant pool referenced by CONVENTION — osac-<tenant>-vippool.
+#   - If the pool already exists (pre-created by the cloud admin or a prior run),
+#     OSAC reuses it — works even when the admin credentials lack VIP-pool write
+#     access.
+#   - If it is missing AND vast_storage_vip_pool_supernet is set, OSAC
+#     self-creates a dedicated pool owned by this tenant (tenant_id) with a
+#     deterministic IP slice carved from the supernet by VAST tenant_id.
+#   - If it is missing and no supernet is set, onboarding fails with pre-create
+#     instructions.
+# For block/NVMe the CSI TENANT_ADMIN resolves the pool by name via
+# GET /vippools/, so it must exist and be tenant-visible; a missing or
+# wrong-owned pool is the OSAC-4260 attach failure. The existence check runs
+# before tenant creation (fail fast); the actual create runs after, since a
+# tenant-owned pool needs the tenant's VAST id.
+# A self-created pool is recorded as vip_pool_owned in the hub Secret; rollback and
+# teardown reclaim only such a pool, never a pre-created one.
+
+- name: Assert _provider_tiers is defined and non-empty
+  ansible.builtin.assert:
+    that:
+      - _provider_tiers is defined
+      - _provider_tiers | length > 0
+    fail_msg: >-
+      _provider_tiers must be provided by the service role dispatcher.
+      This role should not be called directly — use osac.service.storage_provider.
+
+- name: Resolve the backend_id this dispatch is scoped to
+  ansible.builtin.include_tasks: _resolve_backend_id.yaml
+
+- name: Validate tenant_name is a valid DNS label
+  ansible.builtin.fail:
+    msg: >-
+      tenant_name '{{ tenant_name }}' is not a valid DNS label.
+      Must be 1-63 lowercase alphanumeric characters or hyphens,
+      cannot start or end with a hyphen.
+  when: tenant_name is not regex('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+
+- name: Validate tier names are unique
+  ansible.builtin.assert:
+    that:
+      - (_provider_tiers | map(attribute='name') | list | unique | length) == (_provider_tiers | length)
+    fail_msg: "Tier names must be unique."
+    quiet: true
+
+- name: Include shared tier protocol validation
+  ansible.builtin.include_tasks: _validate_tier_protocols.yaml
+
+- name: Compute unique protocols from tiers
+  ansible.builtin.set_fact:
+    _vast_required_protocols: "{{ _provider_tiers | map(attribute='protocol') | unique | sort | list }}"
+
+# ── Tenant-credentials-only mode ──
+# When the backend's connection entry has an endpoint and no admin credentials,
+# make no VAST calls and skip the vendor CSI operator install. Before reporting
+# success, check that the admin flow left no hub Secret behind: a Secret from an
+# earlier admin-credentialed run means VAST objects exist that this run could not
+# manage. Reading the Secret is a Kubernetes read, not a VAST call.
+- name: Decide whether this backend runs without VAST admin credentials
+  ansible.builtin.include_tasks: _detect_credential_mode.yaml
+
+- name: Read tenant config Secret from hub cluster (tenant-credentials-only mode)
+  when: _vast_tenant_credentials_only | bool
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: "{{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+    namespace: "{{ vast_storage_config_namespace }}"
+  register: _vast_setup_hub_secret
+  no_log: true
+  failed_when: false
+
+- name: Refuse to continue without admin credentials unless the hub Secret is readable and absent
+  when: _vast_tenant_credentials_only | bool
+  ansible.builtin.include_tasks: _refuse_without_admin_credentials.yaml
+  vars:
+    _vast_hub_secret_var: _vast_setup_hub_secret
+    _vast_hub_secret_cleared: {}
+    _vast_refuse_unreadable_tail: >-
+      refusing to report setup for backend '{{ _vast_backend_id }}' without knowing whether
+      admin-flow resources exist.
+    _vast_refuse_present_tail: cannot be managed without them.
+
+- name: Report tenant-credentials-only mode in the tenant config
+  when: _vast_tenant_credentials_only | bool
+  ansible.builtin.set_fact:
+    storage_provider_tenant_config:
+      provider: vast
+      backend_id: "{{ _vast_backend_id }}"
+      tenant_credentials_only: true
+
+- name: Log that VAST work is skipped
+  when: _vast_tenant_credentials_only | bool
+  ansible.builtin.debug:
+    msg: >-
+      No admin credentials supplied for VAST backend '{{ _vast_backend_id }}':
+      skipping VAST API calls and vendor CSI operator install.
+
+# The alias name of tenant `x-y` is also the legacy per-backend Secret name of
+# tenant `x` on backend `y`. Taking it over would destroy that tenant's stored
+# credentials, so stop here: before any VAST call, and outside the block whose
+# rescue rolls back.
+- name: Read whatever currently holds the operator alias name
+  when: not (_vast_tenant_credentials_only | bool)
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: "{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}"
+    namespace: "{{ vast_storage_config_namespace }}"
+  register: _vast_alias_holder
+  no_log: true
+
+- name: Refuse to replace a Secret that is not this tenant's alias
+  when:
+    - not (_vast_tenant_credentials_only | bool)
+    - _vast_alias_holder.resources | default([]) | length > 0
+    - _vast_alias_holder_labels.get('osac.openshift.io/storage-config-alias', '') != 'true'
+    - _vast_alias_holder_labels.get('osac.openshift.io/tenant', '') != tenant_name
+  vars:
+    _vast_alias_holder_labels: "{{ _vast_alias_holder.resources[0].metadata.labels | default({}) }}"
+    _vast_alias_holder_tenant: "{{ _vast_alias_holder_labels.get('osac.openshift.io/tenant', '') }}"
+  ansible.builtin.fail:
+    msg: >-
+      Secret '{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}' in namespace
+      '{{ vast_storage_config_namespace }}' is not the alias of tenant '{{ tenant_name }}'
+      (its tenant label is '{{ _vast_alias_holder_tenant }}'). If it is the Secret an earlier version
+      wrote for that tenant, run that tenant's storage setup first: it moves the Secret to its new name.
+
+- name: Clear the alias holder Secret from facts
+  ansible.builtin.set_fact:
+    _vast_alias_holder: {}
+  no_log: true
+
+- name: Provision VAST resources for tenant
+  when: not (_vast_tenant_credentials_only | bool)
+  block:
+    - name: Resolve VAST admin credentials from storage_backend_connections
+      ansible.builtin.include_tasks: read_credentials.yaml
+
+    - name: Build VAST VMS connection dict
+      ansible.builtin.set_fact:
+        _vast_vms_conn:
+          host: "{{ vast_endpoint }}"
+          username: "{{ vast_username }}"
+          password: "{{ vast_password }}"
+          validate_certs: "{{ vast_storage_validate_certs }}"
+          timeout: "{{ vast_storage_api_timeout }}"
+      no_log: true
+
+    # ── VIP pool existence check (fail fast, before creating the tenant) ──
+    # The tenant-owned create happens later (needs the VAST tenant id); here we
+    # only decide whether the conventional pool already exists and, if not,
+    # whether we are allowed to self-create it (supernet configured).
+    - name: Resolve the tenant's VIP pool name by convention
+      ansible.builtin.set_fact:
+        vast_storage_vip_pool_name: "osac-{{ tenant_name }}-vippool"
+
+    # Server-side name filter keeps this O(1) as per-tenant pools grow with
+    # tenant count (mirrors the ?name= lookups for tenants/localproviders below).
+    - name: Look up the conventional VIP pool by name
+      ansible.builtin.uri:
+        url: "https://{{ vast_endpoint }}/api/vippools/?name={{ vast_storage_vip_pool_name }}"
+        method: GET
+        url_username: "{{ vast_username }}"
+        url_password: "{{ vast_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ vast_storage_validate_certs }}"
+        timeout: "{{ vast_storage_api_timeout | int }}"
+        status_code: [200]
+      register: _vast_vip_pool_check
+      no_log: true
+
+    # Re-check the exact name client-side too: ?name= may match as a substring
+    # on some VAST versions, and the filtered list is now small either way.
+    # Capture the matched pool so its ownership can be verified after the tenant
+    # id is known (a wrong-owned pool with the conventional name is OSAC-4260).
+    - name: Capture the matched pre-existing VIP pool (if any)
+      ansible.builtin.set_fact:
+        _vast_vip_pool_existing: >-
+          {{ _vast_vip_pool_check.json
+             | selectattr('name', 'equalto', vast_storage_vip_pool_name)
+             | list | first | default({}) }}
+
+    - name: Record whether the conventional VIP pool already exists
+      ansible.builtin.set_fact:
+        _vast_vip_pool_present: "{{ _vast_vip_pool_existing | length > 0 }}"
+
+    - name: Require a pre-created pool or a supernet for self-creation
+      ansible.builtin.fail:
+        msg: >-
+          VIP pool '{{ vast_storage_vip_pool_name }}' does not exist and no
+          VAST_VIP_POOL_SUPERNET is configured for self-creation. Either set
+          VAST_VIP_POOL_SUPERNET (e.g. '10.100.0.0/22') in the storage-operations-ig
+          ConfigMap, or ask the cloud admin to pre-create a PROTOCOLS VIP pool named
+          '{{ vast_storage_vip_pool_name }}', owned by tenant '{{ tenant_name }}'
+          (or All-Tenants), with a routable IP range on the VAST data network.
+          Block/NVMe attach (ControllerPublishVolume) cannot resolve the pool until
+          it exists and is visible to the tenant.
+      when:
+        - not (_vast_vip_pool_present | bool)
+        - vast_storage_vip_pool_supernet | length == 0
+
+    - name: Provision VAST VMS resources
+      block:
+        # ── Local provider: explicit lifecycle ──
+        # VAST auto-creates a local provider per tenant, but we create it
+        # explicitly for naming control and clean teardown without force_remove.
+
+        - name: Authenticate to VAST VMS as admin for local provider setup
+          ansible.builtin.uri:
+            url: "https://{{ vast_endpoint }}/api/token/"
+            method: POST
+            body_format: json
+            body:
+              username: "{{ vast_username }}"
+              password: "{{ vast_password }}"
+            validate_certs: "{{ vast_storage_validate_certs }}"
+            timeout: "{{ vast_storage_api_timeout | int }}"
+            status_code: [200, 201]
+          register: _vast_setup_auth
+          no_log: true
+
+        - name: Set local provider name
+          ansible.builtin.set_fact:
+            _vast_local_provider_name: "{{ vast_storage_local_provider_prefix }}{{ tenant_name }}"
+
+        - name: Check if local provider already exists
+          ansible.builtin.uri:
+            url: "https://{{ vast_endpoint }}/api/localproviders/?name={{ _vast_local_provider_name }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ _vast_setup_auth.json.access }}"
+            validate_certs: "{{ vast_storage_validate_certs }}"
+            timeout: "{{ vast_storage_api_timeout | int }}"
+            status_code: [200]
+          register: _vast_lp_check
+          no_log: true
+
+        - name: Create local provider for tenant
+          when: _vast_lp_check.json | length == 0
+          ansible.builtin.uri:
+            url: "https://{{ vast_endpoint }}/api/localproviders/"
+            method: POST
+            body_format: json
+            body:
+              name: "{{ _vast_local_provider_name }}"
+            headers:
+              Authorization: "Bearer {{ _vast_setup_auth.json.access }}"
+            validate_certs: "{{ vast_storage_validate_certs }}"
+            timeout: "{{ vast_storage_api_timeout | int }}"
+            status_code: [200, 201]
+          register: _vast_lp_create_result
+          no_log: true
+
+        - name: Set local provider ID and creation flag
+          ansible.builtin.set_fact:
+            _vast_local_provider_id: >-
+              {{ (_vast_lp_create_result.json.id | string)
+                 if (_vast_lp_check.json | length == 0)
+                 else (_vast_lp_check.json[0].id | string) }}
+            _vast_local_provider_created: "{{ _vast_lp_check.json | length == 0 }}"
+
+        - name: Log local provider status
+          ansible.builtin.debug:
+            msg: >-
+              Local provider '{{ _vast_local_provider_name }}'
+              {{ 'created' if (_vast_lp_check.json | length == 0) else 'already exists' }}
+              (id: {{ _vast_local_provider_id }})
+
+        # ── Tenant creation with explicit local provider ──
+
+        - name: Check if VAST tenant already exists
+          ansible.builtin.uri:
+            url: "https://{{ vast_endpoint }}/api/tenants/?name={{ tenant_name }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ _vast_setup_auth.json.access }}"
+            validate_certs: "{{ vast_storage_validate_certs }}"
+            timeout: "{{ vast_storage_api_timeout | int }}"
+            status_code: [200]
+          register: _vast_tenant_check
+          no_log: true
+
+        - name: Track whether tenant needs to be created
+          ansible.builtin.set_fact:
+            _vast_tenant_created: "{{ _vast_tenant_check.json | length == 0 }}"
+
+        - name: Create VAST tenant with explicit local provider
+          vastdata.vms.tenants:
+            vms: "{{ _vast_vms_conn }}"
+            name: "{{ tenant_name }}"
+            local_provider_id: "{{ _vast_local_provider_id | int }}"
+            state: present
+          register: _vast_tenant_result
+          no_log: true
+
+        - name: Fail if VAST tenant creation did not return an ID
+          ansible.builtin.fail:
+            msg: >-
+              VAST tenant creation for '{{ tenant_name }}' did not return an ID.
+              Check VAST VMS API connectivity and permissions.
+          when: >-
+            _vast_tenant_result.tenants.id is not defined
+            or _vast_tenant_result.tenants.id | string | length == 0
+
+        - name: Log VAST tenant creation result
+          ansible.builtin.debug:
+            msg: "VAST tenant '{{ tenant_name }}' provisioned with ID: {{ _vast_tenant_result.tenants.id }}, local provider: {{ _vast_local_provider_name }}"
+
+        - name: Set tenant ID for downstream tasks
+          ansible.builtin.set_fact:
+            _vast_tenant_id: "{{ _vast_tenant_result.tenants.id | string }}"
+
+        # A pre-existing pool with the conventional name must be owned by this
+        # tenant (or All-Tenants), or a block TENANT_ADMIN still can't resolve
+        # it — the exact OSAC-4260 failure. Reject a wrong-owned pool instead of
+        # silently adopting it.
+        - name: Verify a pre-existing VIP pool is owned by this tenant (or All-Tenants)
+          ansible.builtin.fail:
+            msg: >-
+              VIP pool '{{ vast_storage_vip_pool_name }}' already exists but is owned by
+              VAST tenant_id {{ _vast_vip_pool_existing.tenant_id | default('unknown') }},
+              which is neither this tenant ({{ _vast_tenant_id }}) nor All-Tenants. A
+              block/NVMe TENANT_ADMIN cannot resolve a pool owned by another tenant
+              (the OSAC-4260 failure mode). Re-create it owned by tenant
+              '{{ tenant_name }}' or as All-Tenants.
+          when:
+            - _vast_vip_pool_present | bool
+            - _vast_vip_pool_existing.tenant_id is defined
+            - _vast_vip_pool_existing.tenant_id is not none
+            - (_vast_vip_pool_existing.tenant_id | int) != (_vast_tenant_id | int)
+
+        # ── Self-create the tenant's dedicated VIP pool when it is missing ──
+        # Only runs when the pool did not already exist (checked pre-tenant). The
+        # pre-tenant gate guarantees a supernet is configured when we reach here.
+        - name: Create the tenant's dedicated VIP pool when absent
+          when: not (_vast_vip_pool_present | bool)
+          block:
+            - name: Carve a deterministic per-tenant slice from the supernet by VAST tenant_id
+              ansible.builtin.set_fact:
+                _vast_vip_slice_start: >-
+                  {{ vast_storage_vip_pool_supernet | ansible.utils.ipaddr('network')
+                     | ansible.utils.ipmath((_vast_tenant_id | int) * (vast_storage_vip_pool_slice_size | int)) }}
+
+            - name: Compute the per-tenant slice end
+              ansible.builtin.set_fact:
+                _vast_vip_slice_end: >-
+                  {{ _vast_vip_slice_start
+                     | ansible.utils.ipmath((vast_storage_vip_pool_slice_size | int) - 1) }}
+
+            - name: Fail when the carved slice overflows the supernet
+              ansible.builtin.fail:
+                msg: >-
+                  Per-tenant VIP slice [{{ _vast_vip_slice_start }}..{{ _vast_vip_slice_end }}]
+                  for VAST tenant_id {{ _vast_tenant_id }} exceeds supernet
+                  {{ vast_storage_vip_pool_supernet }}. Enlarge VAST_VIP_POOL_SUPERNET or
+                  reduce VAST_VIP_POOL_SLICE_SIZE.
+              when: >-
+                (_vast_vip_slice_end | ansible.utils.ipaddr('int'))
+                > (vast_storage_vip_pool_supernet | ansible.utils.ipaddr('last_usable') | ansible.utils.ipaddr('int'))
+
+            - name: Create the dedicated per-tenant VIP pool (falls back to pre-create on permission denial)
+              block:
+                - name: Create dedicated VIP pool owned by the tenant
+                  vastdata.vms.vippools:
+                    vms: "{{ _vast_vms_conn }}"
+                    name: "{{ vast_storage_vip_pool_name }}"
+                    tenant_id: "{{ _vast_tenant_id | int }}"
+                    ip_ranges: [["{{ _vast_vip_slice_start }}", "{{ _vast_vip_slice_end }}"]]
+                    subnet_cidr: "{{ vast_storage_vip_pool_supernet | ansible.utils.ipaddr('prefix') | int }}"
+                    gw_ip: "{{ vast_storage_vip_pool_gw_ip if (vast_storage_vip_pool_gw_ip | default('') | length > 0) else omit }}"
+                    gw_ipv6: "{{ vast_storage_vip_pool_gw_ipv6 if (vast_storage_vip_pool_gw_ipv6 | default('') | length > 0) else omit }}"
+                    role: PROTOCOLS
+                    state: present
+                  register: _vast_vip_pool_result
+                  no_log: true
+
+                - name: Log VIP pool creation
+                  ansible.builtin.debug:
+                    msg: >-
+                      Created dedicated VIP pool '{{ vast_storage_vip_pool_name }}'
+                      (tenant_id {{ _vast_tenant_id }}, range
+                      {{ _vast_vip_slice_start }}..{{ _vast_vip_slice_end }}).
+              rescue:
+                - name: Fail with pre-create instructions when VIP pool creation is not permitted
+                  ansible.builtin.fail:
+                    msg: >-
+                      Could not create VIP pool '{{ vast_storage_vip_pool_name }}'
+                      ({{ ansible_failed_result.msg | default('permission denied') }}).
+                      If the admin credentials lack VIP-pool write access, ask the cloud
+                      admin to pre-create a PROTOCOLS pool named
+                      '{{ vast_storage_vip_pool_name }}', owned by tenant '{{ tenant_name }}'
+                      (or All-Tenants), with a routable IP range on the VAST data network.
+
+        - name: Create per-tenant VMS manager with CSI role
+          ansible.builtin.include_tasks: create_tenant_manager.yaml
+
+        - name: Read the tenant config Secret an earlier run left, if any
+          # Only the VIP-pool ownership flag is read: it has to survive a re-run,
+          # or a pool this role created stops being reclaimable the second time
+          # setup runs (or after teardown handed the flag over to this backend).
+          # Read before the payload below, which consults the flag.
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          register: _vast_previous_backend_secret
+          no_log: true
+          failed_when: false
+
+        - name: Build the tenant config Secret payload
+          ansible.builtin.set_fact:
+            _vast_tenant_config_data:
+              tenant_uid_hash: "{{ (tenant_uid | hash('sha256'))[:8] }}"
+              vast_tenant_id: "{{ _vast_tenant_result.tenants.id | string }}"
+              vast_local_provider_id: "{{ _vast_local_provider_id | string }}"
+              vip_pool_name: "{{ vast_storage_vip_pool_name }}"
+              # True only when this role created the pool (no pre-existing pool was
+              # found) or a previous run recorded that it did. Teardown reclaims the
+              # pool and its addresses on that flag and never touches an
+              # operator-provided one; preserving an earlier 'true' keeps it
+              # reclaimable after a re-run or after teardown handed it over from the
+              # backend that originally created the pool.
+              vip_pool_owned: >-
+                {{ 'true'
+                   if (not (_vast_vip_pool_present | bool))
+                      or ((_vast_previous_backend_secret.resources | default([]) | length > 0)
+                          and ((_vast_previous_backend_secret.resources[0].data.vip_pool_owned
+                                | default('') | b64decode) == 'true'))
+                   else 'false' }}
+              vip_pool_fqdn: "{{ vast_storage_vip_pool_fqdn | default('') }}"
+              vast_endpoint: "{{ vast_endpoint }}"
+              storage_provider_type: "vast"
+              tenant_manager_name: "{{ _vast_tenant_manager_name }}"
+              tenant_manager_username: "{{ _vast_tenant_manager_username }}"
+              tenant_manager_password: "{{ _vast_tenant_manager_password }}"
+              tenant_manager_id: "{{ _vast_tenant_manager_id | default('') | string }}"
+              tenant_role_id: "{{ _vast_tenant_role_id | default('') | string }}"
+              block_encryption_passphrase: "{{ storage_provider_block_encryption_passphrase | default('') }}"
+          no_log: true
+
+        # The vendor Volume provisioner in osac-operator reads the hub Secret by
+        # the tenant name alone (vast-tenant-config-<tenant>). The suffixed name
+        # above keeps per-backend data distinct for this role; publish the
+        # operator's lookup name as an alias too so a standalone BLOCK Volume
+        # can resolve its tenant credentials. The provisioner supports one VAST
+        # connection per tenant today; with several backends the alias holds the
+        # last one that ran.
+        #
+        # The alias deliberately has no tenant or storage-provider label: the
+        # operator's storage readiness and the shared-tenant check list hub
+        # Secrets by those labels and expect one Secret per backend. The
+        # backend-id label records which backend owns it for teardown.
+        #
+        # Written before the labelled per-backend Secret on purpose: readiness is
+        # keyed on that labelled Secret, so a run that dies between the two writes
+        # must not leave the tenant looking ready with no alias for the
+        # provisioner to read.
+        - name: Alias the tenant config Secret to the operator's lookup name
+          kubernetes.core.k8s:
+            state: present
+            # Replace rather than merge, so an alias written by an earlier
+            # version loses the tenant and storage-provider labels.
+            force: true
+            definition:
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: "{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}"
+                namespace: "{{ vast_storage_config_namespace }}"
+                labels:
+                  app.kubernetes.io/managed-by: osac-aap
+                  osac.openshift.io/storage-backend-id: "{{ _vast_backend_id }}"
+                  osac.openshift.io/storage-config-alias: "true"
+              type: Opaque
+              stringData: "{{ _vast_tenant_config_data }}"
+          no_log: true
+
+        - name: Persist tenant config to K8s Secret on hub cluster
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: "{{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+                namespace: "{{ vast_storage_config_namespace }}"
+                labels:
+                  app.kubernetes.io/managed-by: osac-aap
+                  osac.openshift.io/storage-provider: vast
+                  osac.openshift.io/storage-backend-id: "{{ _vast_backend_id }}"
+                  osac.openshift.io/tenant: "{{ tenant_name }}"
+              type: Opaque
+              stringData: "{{ _vast_tenant_config_data }}"
+          no_log: true
+
+        # Upgrade migration. Before the per-backend Secret moved to its own
+        # prefix, `<tenant-config-prefix><tenant>-<backend>` WAS the per-backend
+        # Secret, so an upgraded cluster still holds one. Left behind it wedges
+        # teardown: _check_shared_vast_tenant lists hub Secrets by the tenant and
+        # storage-provider labels, so the stale Secret of an already-torn-down
+        # backend still counts as a same-endpoint peer and the last backend keeps
+        # `_vast_skip_tenant_delete` set -- the VAST tenant can then never be
+        # deleted. It also re-creates the name collision this split fixes, because
+        # that name is the alias of a tenant called `<tenant>-<backend>`.
+        #
+        # Only the real legacy Secret is deleted. The same name can legitimately
+        # belong to another tenant's alias, so require this tenant and this
+        # backend in the labels, and never touch a Secret marked as an alias.
+        - name: Read whatever currently holds the legacy per-backend Secret name
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          register: _vast_legacy_backend_secret
+          no_log: true
+          failed_when: false
+
+        - name: Delete the legacy per-backend Secret left by an earlier version
+          when:
+            - _vast_legacy_backend_secret.resources | default([]) | length > 0
+            - >-
+              (_vast_legacy_backend_secret.resources[0].metadata.labels | default({}))
+              .get('osac.openshift.io/tenant', '') == tenant_name
+            - >-
+              (_vast_legacy_backend_secret.resources[0].metadata.labels | default({}))
+              .get('osac.openshift.io/storage-backend-id', '') == _vast_backend_id
+            - >-
+              (_vast_legacy_backend_secret.resources[0].metadata.labels | default({}))
+              .get('osac.openshift.io/storage-config-alias', '') != 'true'
+          kubernetes.core.k8s:
+            state: absent
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          no_log: true
+
+      rescue:
+        # Rollback uses live VMS queries to find and delete all tenant resources.
+        - name: Rollback - reclaim the VIP pool this run created
+          when: not (_vast_vip_pool_present | bool)
+          vastdata.vms.vippools:
+            vms: "{{ _vast_vms_conn }}"
+            name: "{{ vast_storage_vip_pool_name }}"
+            state: absent
+          ignore_errors: true  # noqa: ignore-errors
+          no_log: true
+
+        - name: Log rollback context
+          ansible.builtin.debug:
+            msg: >-
+              ROLLBACK: tenant={{ tenant_name }}, backend_id={{ _vast_backend_id | default('UNDEFINED') }},
+              Secret name will be: {{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id | default('UNDEFINED') }}
+
+        - name: Rollback - delete per-tenant VMS manager
+          ansible.builtin.include_tasks: delete_tenant_manager.yaml
+          when: _vast_tenant_manager_name is defined and _vast_tenant_manager_name | length > 0
+          ignore_errors: true  # noqa: ignore-errors
+
+        - name: Rollback - check if hub Secret exists before deletion
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          register: _vast_rollback_secret_check
+          ignore_errors: true
+          no_log: true
+
+        - name: Log Secret existence before rollback deletion
+          ansible.builtin.debug:
+            msg: >-
+              Rollback: Checking for Secret {{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}:
+              {{ 'EXISTS (' ~ _vast_rollback_secret_check.resources | length ~ ' found)' if (_vast_rollback_secret_check.resources | default([]) | length > 0) else 'NOT FOUND' }}
+
+        - name: Rollback - delete hub Secret
+          kubernetes.core.k8s:
+            state: absent
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          register: _vast_rollback_secret_delete
+          ignore_errors: true  # noqa: ignore-errors
+          no_log: true
+
+        - name: Rollback - read the operator alias Secret before deleting it
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          register: _vast_rollback_alias_check
+          ignore_errors: true  # noqa: ignore-errors
+          no_log: true
+
+        # The alias is shared by every backend of this tenant: only remove it when
+        # this backend owns it, or an earlier backend's credentials are lost.
+        - name: Rollback - delete the operator alias Secret when this backend owns it
+          when:
+            - _vast_rollback_alias_check.resources | default([]) | length > 0
+            - >-
+              (_vast_rollback_alias_check.resources[0].metadata.labels | default({}))
+              .get('osac.openshift.io/storage-backend-id', '') == (_vast_backend_id | default('') | string)
+          kubernetes.core.k8s:
+            state: absent
+            api_version: v1
+            kind: Secret
+            name: "{{ vast_storage_tenant_config_secret_prefix }}{{ tenant_name }}"
+            namespace: "{{ vast_storage_config_namespace }}"
+          ignore_errors: true  # noqa: ignore-errors
+          no_log: true
+
+        - name: Log Secret deletion result
+          ansible.builtin.debug:
+            msg: >-
+              Rollback Secret deletion for {{ vast_storage_tenant_backend_config_secret_prefix }}{{ tenant_name }}-{{ _vast_backend_id }}:
+              {{ 'deleted' if (_vast_rollback_secret_delete is defined and not _vast_rollback_secret_delete.failed) else 'failed or skipped' }}
+
+        - name: Rollback - check if tenant is shared before cleanup
+          when:
+            - _vast_vms_conn is defined
+            - vast_endpoint is defined
+            - _vast_backend_id is defined
+          ansible.builtin.include_tasks: _check_shared_vast_tenant.yaml
+          ignore_errors: true
+
+        - name: Rollback - authenticate for VMS cleanup
+          when:
+            - _vast_vms_conn is defined
+            - not (_vast_skip_tenant_delete | default(false) | bool)
+          ansible.builtin.uri:
+            url: "https://{{ vast_endpoint }}/api/token/"
+            method: POST
+            body_format: json
+            body:
+              username: "{{ vast_username }}"
+              password: "{{ vast_password }}"
+            validate_certs: "{{ vast_storage_validate_certs }}"
+            timeout: "{{ vast_storage_api_timeout | int }}"
+            status_code: [200, 201]
+          register: _vast_rollback_auth
+          ignore_errors: true
+          no_log: true
+
+        - name: Rollback - clean up VMS resources via live tenant_id queries
+          when:
+            - _vast_vms_conn is defined
+            - _vast_rollback_auth is not failed
+            - _vast_tenant_result is defined
+            - _vast_tenant_result.tenants.id is defined
+            - not (_vast_skip_tenant_delete | default(false) | bool)
+          ansible.builtin.include_tasks: delete_vms_resources_by_tenant.yaml
+          loop:
+            - views
+            - quotas
+            - viewpolicies
+            - qospolicies
+          loop_control:
+            loop_var: _vast_cleanup_resource
+          vars:
+            _vast_cleanup_auth_token: "{{ _vast_rollback_auth.json.access }}"
+            _vast_cleanup_tenant_id: "{{ _vast_tenant_result.tenants.id }}"
+          ignore_errors: true  # noqa: ignore-errors
+
+        - name: Rollback - delete VAST tenant (before local provider)
+          when:
+            - _vast_vms_conn is defined
+            - _vast_tenant_created | default(false) | bool
+            - not (_vast_skip_tenant_delete | default(false) | bool)
+          vastdata.vms.tenants:
+            vms: "{{ _vast_vms_conn }}"
+            name: "{{ tenant_name }}"
+            state: absent
+            force_remove: true
+          retries: 3
+          delay: 10
+          until: _vast_rollback_tenant_result is not failed
+          register: _vast_rollback_tenant_result
+          ignore_errors: true  # noqa: ignore-errors
+          no_log: true
+
+        - name: Rollback - delete local provider
+          when:
+            - _vast_local_provider_created | default(false) | bool
+            - _vast_local_provider_id is defined
+            - _vast_local_provider_id | string | length > 0
+            - _vast_rollback_auth is defined
+            - _vast_rollback_auth is not failed
+            - not (_vast_skip_tenant_delete | default(false) | bool)
+          ansible.builtin.uri:
+            url: "https://{{ vast_endpoint }}/api/localproviders/{{ _vast_local_provider_id }}/"
+            method: DELETE
+            headers:
+              Authorization: "Bearer {{ _vast_rollback_auth.json.access }}"
+            validate_certs: "{{ vast_storage_validate_certs }}"
+            timeout: "{{ vast_storage_api_timeout | int }}"
+            status_code: [200, 204, 404]
+          ignore_errors: true  # noqa: ignore-errors
+          no_log: true
+
+        - name: Report VAST API failure with tenant context
+          ansible.builtin.fail:
+            msg: >-
+              VAST API operation failed for tenant '{{ tenant_name }}'.
+              Failed task: {{ ansible_failed_task.name | default('unknown') }}.
+              Error: {{ ansible_failed_result.msg | default('see logs for details') }}.
+              Rollback attempted for partially-created resources.
+
+  always:
+    # Clear all credential facts from play scope.
+    # NOTE: _vast_tenant_result is intentionally NOT cleared here because the
+    # storage_provider_tenant_config output fact (set after this always block)
+    # references _vast_tenant_result.tenants.id. Clearing it would produce empty output.
+    - name: Clear all credential facts from play scope
+      ansible.builtin.set_fact:
+        vast_endpoint: ""
+        vast_username: ""
+        vast_password: ""
+        _vast_vms_conn: {}
+
+        _vast_tenant_id: ""
+        _vast_tenant_config_data: {}
+        _vast_tenant_manager_name: ""
+        _vast_tenant_manager_username: ""
+        _vast_tenant_manager_password: ""
+        _vast_tenant_manager_id: ""
+        _vast_tenant_role_id: ""
+        _vast_local_provider_id: ""
+        _vast_local_provider_name: ""
+        _vast_local_provider_created: false
+        _vast_tenant_created: false
+        _vast_tenant_check: {}
+        _vast_setup_auth: {}
+        _vast_lp_check: {}
+        _vast_lp_create_result: {}
+        _vast_vip_pool_check: {}
+        _vast_vip_pool_existing: {}
+        _vast_vip_pool_present: false
+        _vast_vip_slice_start: ""
+        _vast_vip_slice_end: ""
+        _vast_vip_pool_result: {}
+        # Both are whole Secret objects (they carry the tenant manager password).
+        _vast_previous_backend_secret: {}
+        _vast_legacy_backend_secret: {}
+      no_log: true
+
+- name: Set storage_provider_tenant_config output fact
+  when: not (_vast_tenant_credentials_only | bool)
+  ansible.builtin.set_fact:
+    storage_provider_tenant_config:
+      vast_tenant_id: "{{ _vast_tenant_result.tenants.id | string }}"
+      vip_pool_name: "{{ vast_storage_vip_pool_name }}"

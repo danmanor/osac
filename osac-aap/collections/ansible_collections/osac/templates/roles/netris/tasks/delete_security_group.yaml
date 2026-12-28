@@ -1,0 +1,7 @@
+---
+# A SecurityGroup needs nothing from the Netris fabric (D-9); see
+# create_security_group.yaml. Nothing to remove, nothing published.
+- name: Skip the SecurityGroup deletion on Netris
+  ansible.builtin.include_tasks: _noop.yaml
+  vars:
+    netris_noop: remove an ACL

@@ -1,0 +1,129 @@
+---
+# Build root disk volume definition (dataVolume)
+- name: Build root disk volume (dataVolume)
+  ansible.builtin.set_fact:
+    root_disk_volume:
+      - name: root-disk
+        dataVolume:
+          name: "{{ compute_instance_name }}-root-disk"
+
+- name: Build template spec base (Linux)
+  ansible.builtin.set_fact:
+    vm_template_spec:
+      domain:
+        cpu:
+          sockets: "{{ vm_cpu_sockets }}"
+          cores: 1
+          threads: 1
+        memory:
+          guest: "{{ vm_memory }}"
+        resources:
+          requests:
+            memory: "{{ vm_memory }}"
+        devices:
+          disks:
+            - name: root-disk
+              disk:
+                bus: virtio
+          interfaces: "{{ vm_network_interfaces }}"
+          # USB tablet provides absolute cursor positioning for VNC
+          inputs:
+            - name: tablet
+              type: tablet
+              bus: usb
+        features:
+          smm:
+            enabled: true
+          acpi: {}
+          apic: {}
+          hyperv:
+            relaxed: {}
+            vapic: {}
+            spinlocks:
+              spinlocks: 8191
+      networks: "{{ vm_network_networks }}"
+      volumes: "{{ root_disk_volume }}"
+  when: guest_os_family != 'windows'
+
+- name: Build template spec base (Windows)
+  ansible.builtin.set_fact:
+    vm_template_spec:
+      domain:
+        cpu:
+          sockets: "{{ vm_cpu_sockets }}"
+          cores: 1
+          threads: 1
+        memory:
+          guest: "{{ vm_memory }}"
+        resources:
+          requests:
+            memory: "{{ vm_memory }}"
+        firmware:
+          bootloader:
+            efi:
+              secureBoot: true
+        clock:
+          utc: {}
+          timer:
+            hpet:
+              present: false
+            pit:
+              tickPolicy: delay
+            rtc:
+              tickPolicy: catchup
+            hyperv: {}
+        devices:
+          disks:
+            - name: root-disk
+              disk:
+                bus: virtio
+          interfaces: "{{ vm_network_interfaces }}"
+          # USB tablet provides absolute cursor positioning for VNC
+          inputs:
+            - name: tablet
+              type: tablet
+              bus: usb
+          tpm: {}
+          rng: {}
+        features:
+          smm:
+            enabled: true
+          acpi: {}
+          apic: {}
+          hyperv:
+            relaxed: {}
+            vapic: {}
+            spinlocks:
+              spinlocks: 8192
+      networks: "{{ vm_network_networks }}"
+      volumes: "{{ root_disk_volume }}"
+  when: guest_os_family == 'windows'
+
+- name: Add GPU passthrough devices to template spec
+  ansible.builtin.set_fact:
+    vm_template_spec: "{{ vm_template_spec | combine(gpu_patch, recursive=True, list_merge='append') }}"
+  vars:
+    gpu_patch:
+      domain:
+        devices:
+          hostDevices:
+            - name: "gpu-{{ item }}"
+              deviceName: "{{ compute_instance.spec.gpu.resourceName }}"
+  loop: "{{ range(compute_instance.spec.gpu.count | int) | list }}"
+  when: compute_instance.spec.gpu is defined
+
+# Large GPU PCI BARs need UEFI (OVMF) to map; SeaBIOS hangs at boot. Windows
+# already sets EFI above, so scope to Linux.
+- name: Boot Linux GPU VMs with UEFI
+  ansible.builtin.set_fact:
+    vm_template_spec: "{{ vm_template_spec | combine(efi_patch, recursive=True) }}"
+  vars:
+    efi_patch:
+      domain:
+        firmware:
+          bootloader:
+            efi:
+              secureBoot: false
+  when:
+    - compute_instance.spec.gpu is defined
+    - guest_os_family != 'windows'

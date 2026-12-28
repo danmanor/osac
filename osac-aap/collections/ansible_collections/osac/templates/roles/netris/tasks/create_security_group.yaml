@@ -1,0 +1,7 @@
+---
+# A SecurityGroup needs nothing from the Netris fabric (D-9): the Kubernetes
+# manager enforces it. The task publishes nothing, also for rule updates.
+- name: Skip the SecurityGroup on Netris
+  ansible.builtin.include_tasks: _noop.yaml
+  vars:
+    netris_noop: apply an ACL
