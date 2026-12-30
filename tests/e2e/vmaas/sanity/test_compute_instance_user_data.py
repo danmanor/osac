@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
 
@@ -14,11 +14,23 @@ import pytest
 from tests.e2e.core import failure_snapshot
 from tests.e2e.core.failures import E2EFailure, Kind
 from tests.e2e.core.grpc_client import GRPCClient
-from tests.e2e.core.helpers import unique_name, wait_for_cr, wait_for_deletion, wait_for_grpc_removal, wait_for_running
+from tests.e2e.core.helpers import (
+    unique_name,
+    wait_for_cr,
+    wait_for_deletion,
+    wait_for_external_ip_allocated,
+    wait_for_external_ip_cr,
+    wait_for_external_ip_deletion,
+    wait_for_grpc_removal,
+    wait_for_nat_gateway_deletion,
+    wait_for_nat_gateway_ready,
+    wait_for_running,
+)
 from tests.e2e.core.k8s_client import K8sClient
 from tests.e2e.core.osac_cli import OsacCLI
 from tests.e2e.core.runner import poll_until
 from tests.e2e.core.wait_kinds import WaitResourceKind
+from tests.e2e.networking.vmaas.stack import wait_for_grpc_external_ip_allocated
 from tests.e2e.vmaas.sanity.test_console import _create_ticket, _ws_connect, _ws_recv, _ws_url
 
 pytestmark = pytest.mark.sanity
@@ -74,6 +86,56 @@ def _wait_for_first_boot_banner(
     )
 
 
+@pytest.fixture
+def internet_access(
+    request: pytest.FixtureRequest, grpc: GRPCClient, k8s_hub_client: K8sClient, networking_provisioning_enabled: bool
+) -> Iterator[None]:
+    """Give the shared test network a NATGateway when provider networking is enabled.
+
+    CDI downloads an HTTP image from a pod in the VM namespace. With provider networking that
+    pod is on the tenant network, which has no way out without a NATGateway.
+    """
+    if not networking_provisioning_enabled:
+        yield
+        return
+    pool: str | None = request.getfixturevalue("shared_external_ip_pool")
+    if pool is None:
+        pytest.skip("an HTTP image needs a NATGateway, and OSAC_EXTERNAL_IP_POOL_CIDR is not set")
+    network: dict[str, str] = request.getfixturevalue("default_networking")
+    name = unique_name("e2e-image-nat")
+    external_ip = grpc.create_external_ip(name=name, pool=pool)
+    external_ip_cr = ""
+    nat_gateway = ""
+    nat_gateway_cr = ""
+    try:
+        external_ip_cr = wait_for_external_ip_cr(k8s=k8s_hub_client, uuid=external_ip)
+        wait_for_external_ip_allocated(k8s=k8s_hub_client, name=external_ip_cr)
+        # The server accepts a NATGateway only once the API, not only the CR, says ALLOCATED.
+        wait_for_grpc_external_ip_allocated(grpc, external_ip)
+        nat_gateway = grpc.create_nat_gateway(
+            name=name, virtual_network_id=network["virtual_network_id"], external_ip_id=external_ip
+        )
+        nat_gateway_cr = poll_until(
+            fn=lambda: k8s_hub_client.get_nat_gateway_name(uuid=nat_gateway, checked=False),
+            until=lambda cr: cr != "",
+            retries=30,
+            delay=5,
+            description=f"NATGateway CR for {name}",
+            resource_kind=WaitResourceKind.NAT_GATEWAY,
+            resource_id=nat_gateway,
+        )
+        wait_for_nat_gateway_ready(k8s=k8s_hub_client, name=nat_gateway_cr)
+        yield
+    finally:
+        if nat_gateway:
+            grpc.delete_nat_gateway(nat_gateway_id=nat_gateway)
+            if nat_gateway_cr:
+                wait_for_nat_gateway_deletion(k8s=k8s_hub_client, name=nat_gateway_cr)
+        grpc.delete_external_ip(external_ip_id=external_ip)
+        if external_ip_cr:
+            wait_for_external_ip_deletion(k8s=k8s_hub_client, name=external_ip_cr)
+
+
 # Follow upstream updates within each guest's release series or stream.
 IMAGES = [
     pytest.param("quay.io/containerdisks/ubuntu:24.04", cloud_config, None, id="ubuntu-24.04-cloud-init"),
@@ -108,6 +170,8 @@ def test_compute_instance_applies_user_data(
     request: pytest.FixtureRequest,
 ) -> None:
     is_http = sha256_digest is not None
+    if is_http:
+        request.getfixturevalue("internet_access")
     image = unique_name("e2e-image")
     image_id = grpc.create_disk_image(
         name=image,
