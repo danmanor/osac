@@ -159,7 +159,7 @@ def lifecycle_network(
 ) -> Iterator[LifecycleNetwork]:
     """Create the VM's network dependencies and remove them in reverse order."""
     if networking_provisioning_enabled:
-        pytest.fail("OSAC-6110 requires provider networking to be disabled")
+        pytest.skip("OSAC-6110 requires provider networking to be disabled")
     existing_networks = []
     offset = 0
     while True:
