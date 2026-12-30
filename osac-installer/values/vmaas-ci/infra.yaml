@@ -43,6 +43,10 @@ bundledPostgres:
   database:
     name: service
     user: service
+  resources:
+    limits:
+      cpu: "2"
+      memory: 2Gi
 
 # --- Bundled OpenBao ---
 # Bundled OpenBao for testing and CI. Not for production.
