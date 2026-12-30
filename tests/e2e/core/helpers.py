@@ -71,7 +71,8 @@ _HOSTED_CONTROL_PLANE_VERSION_CONDITIONS = {"ClusterVersionFailing": "False"}
 # reads as named phases instead of undifferentiated polling. Assisted Service
 # assigns a worker's host during installation, so registration alone is not
 # binding progress and the install state is the only evidence a run is moving.
-_WORKER_AGENT_RETRIES = 61
+# With provider networking the hosts join the tenant network first. For two hosts that takes over 12 minutes on Netris.
+_WORKER_AGENT_RETRIES = 121
 _WORKER_AGENT_DELAY = 10
 _WORKER_INSTALL_RETRIES = 121
 _WORKER_INSTALL_DELAY = 10

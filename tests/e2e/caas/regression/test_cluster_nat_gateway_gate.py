@@ -74,7 +74,7 @@ def test_cluster_create_requires_ready_nat_gateway(
                 "object": {
                     "metadata": {"name": cluster_name},
                     "spec": {
-                        "template": {"name": cluster_template},
+                        "template": {"name": cluster_template, "tenant": "shared"},
                         "version": {"name": caas_cluster_version["name"]},
                         "node_sets": {
                             "workers": {"size": 1, "bare_metal": {"instance_type": {"name": "ci-worker-bm"}}}
