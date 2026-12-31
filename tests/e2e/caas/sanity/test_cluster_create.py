@@ -52,7 +52,8 @@ from tests.e2e.core.osac_cli import OsacCLI
 from tests.e2e.core.runner import poll_until, run
 from tests.e2e.core.wait_kinds import WaitResourceKind
 
-pytestmark = pytest.mark.sanity
+# The host quota checks need an instance type that no other parallel test uses.
+pytestmark = [pytest.mark.sanity, pytest.mark.xdist_group("caas-create")]
 
 _WORKER_METRICS = ("osac_caas_worker_desired", "osac_caas_worker_ready", "osac_caas_worker_provisioning_failures_total")
 _WORKER_LEVEL_METRICS = _WORKER_METRICS[:2]
